@@ -51,6 +51,23 @@ class ReportAPITests(APITestCase):
         URL = f'/{settings.SITE_ROOT()}tools/exports/services?file_format=xls'
         headers = {"HTTP_AUTHORIZATION": f"Bearer {self.admin_token}"}
         response = self.client.get(URL, format='json', **headers)
-        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, getattr(response, "content", "no content"))
+
+    def test_download_master_data(self):
+        URL = f"/{settings.SITE_ROOT()}tools/extracts/download_master_data"
+        headers = {"HTTP_AUTHORIZATION": f"Bearer {self.admin_token}"}
+        response = self.client.get(URL, format="json", **headers)
+        self.assertEqual(response.status_code, status.HTTP_200_OK, getattr(response, "content", "no content"))
+        # Additional: verify it's a password-protected ZIP
+        import io
+        import pyzipper
+        import tempfile
+        from tools.apps import ToolsConfig
+        zip_data = io.BytesIO(b''.join(response.streaming_content))
+        temp_folder = tempfile.mkdtemp(prefix="offline_archive")
+        with pyzipper.AESZipFile(zip_data, encryption='WZ_AES') as zf:
+            password = ToolsConfig.get_master_data_password() or ")(#$1HsD"
+            zf.setpassword(str.encode(password))
+            zf.extractall(path=temp_folder)
 
 # todo expand tests

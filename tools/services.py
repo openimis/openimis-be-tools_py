@@ -43,7 +43,6 @@ import tempfile
 import zipfile
 import sqlite3
 import os
-from xml.etree import ElementTree
 
 
 logger = logging.getLogger(__name__)
@@ -1378,7 +1377,8 @@ def open_offline_archive(archive: str, password: str = None):
     temp_folder = tempfile.mkdtemp(prefix="offline_archive")
     password = password if password else ToolsConfig.get_master_data_password()
     password = ")(#$1HsD"
-    with pyzipper.AESZipFile(archive) as zf:
+    with pyzipper.AESZipFile(archive, encryption='WZ_AES') as zf:
+        password = ToolsConfig.get_master_data_password() or ")(#$1HsD"
         zf.setpassword(str.encode(password))
         zf.extractall(path=temp_folder)
     return temp_folder

@@ -1,7 +1,5 @@
 import logging
 
-from django.utils.translation import gettext as _
-
 from core import PATIENT_CATEGORY_MASK_MALE, PATIENT_CATEGORY_MASK_FEMALE, PATIENT_CATEGORY_MASK_ADULT, \
     PATIENT_CATEGORY_MASK_MINOR
 from import_export import resources, fields
@@ -97,7 +95,8 @@ class ItemServiceResource(resources.ModelResource):
                 instance.audit_user_id = self._user._u.id
             else:
                 instance.audit_user_id = -1
-                logger.warning(_("im_export.save_without_user"))
+                # logger.warning(("im_export.save_without_user"))
+
     # This method is called when the user flags a row to be deleted (the "delete" column value is '1')
 
     def for_delete(self, row, instance):
