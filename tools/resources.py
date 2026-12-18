@@ -1,3 +1,7 @@
+import logging
+
+from django.utils.translation import gettext as _
+
 from core import PATIENT_CATEGORY_MASK_MALE, PATIENT_CATEGORY_MASK_FEMALE, PATIENT_CATEGORY_MASK_ADULT, \
     PATIENT_CATEGORY_MASK_MINOR
 from import_export import resources, fields
@@ -6,6 +10,8 @@ from import_export.widgets import IntegerWidget, BooleanWidget
 
 from medical.models import Item, Service
 from tools.services import validate_imported_item_row, validate_imported_service_row
+
+logger = logging.getLogger(__name__)
 
 
 def process_imported_patient_categories(row):
@@ -94,12 +100,14 @@ class ItemServiceResource(resources.ModelResource):
                 # logger.warning(("im_export.save_without_user"))
 
     # This method is called when the user flags a row to be deleted (the "delete" column value is '1')
+
     def for_delete(self, row, instance):
         if "delete" in row:
             return self.fields['delete'].clean(row)
 
-
 # This class is responsible for customizing the import and export processes
+
+
 class ItemResource(ItemServiceResource):
 
     class Meta:

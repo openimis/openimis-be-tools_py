@@ -105,7 +105,7 @@ def load_diagnoses_xml(xml):
         try:
             code = get_xml_element(elm, "DiagnosisCode")
             name = get_xml_element(elm, "DiagnosisName")
-        except Exception:
+        except AttributeError:
             errors.append("Diagnosis has no code or no name")
             continue
 
@@ -254,7 +254,6 @@ def get_xml_element(elm, element_name, default=marker):
 
 class InvalidXmlInt(ValueError):
     """Exception raised when an XML element is not a valid integer."""
-    pass
 
 
 def get_xml_element_int(elm, element_name, default=marker):
@@ -269,7 +268,6 @@ def get_xml_element_int(elm, element_name, default=marker):
 
 class InvalidXmlFloat(ValueError):
     """Exception raised when an XML element is not a valid float."""
-    pass
 
 
 def get_xml_element_float(elm, element_name, default=marker):
@@ -730,8 +728,8 @@ def get_parent_location(code):
     return Location.objects.filter(code=code, *Location.filter_validity()).first()
 
 
-def __chunk_list(location, size=1000):
-    return (location[index:index + size] for index in range(0, len(location), size))
+def __chunk_list(items, size=1000):
+    return (items[index:index + size] for index in range(0, len(items), size))
 
 
 def upload_locations(user, xml, strategy=STRATEGY_INSERT, dry_run=False):
@@ -965,6 +963,9 @@ def create_master_data_export(user):
         "relations": """SELECT "RelationId", "Relation", "SortOrder", "AltLanguage" FROM "tblRelations";""",
         "phoneDefaults": """SELECT "RuleName", "RuleValue" FROM "tblIMISDefaultsPhone";""",
         "genders": """SELECT "Code", "Gender", "AltLanguage", "SortOrder" FROM "tblGender";""",
+        "ModuleConfiguration": """SELECT "id"::text, "module", "version", "config", TO_CHAR("is_disabled_until", 'yyyy-MM-dd')is_disabled_until, "is_exposed", "layer" FROM "core_ModuleConfiguration" WHERE "layer"='fe' AND "is_exposed" is true;"""
+        if connection.vendor == "postgresql" else
+        """SELECT CAST("id" AS VARCHAR(36)), "module", "version", "config", FORMAT("is_disabled_until", 'yyyy-MM-dd')is_disabled_until, "is_exposed", "layer" FROM "core_ModuleConfiguration" WHERE "layer"='fe' AND "is_exposed" = 'true'""",
     }
 
     results = {}
@@ -988,15 +989,21 @@ def create_master_data_export(user):
         # We close it directly since the only thing we want is to have a temporary file that will not be deleted
         zip_file.close()
 
-        password = ToolsConfig.get_master_data_password() or ")(#$1HsD"
-        zf = pyzipper.AESZipFile(
-            zip_file.name, 'w',
-            encryption='WZ_AES',
-            compression=pyzipper.ZIP_DEFLATED,
-        )
-        zf.setpassword(password.encode())
-        zf.write(master_data_file_path, "MasterData.txt")
-        zf.close()
+        password = ToolsConfig.get_master_data_password()
+        if password:
+            # WinZip AES-256, which the policies app reads with zip4j (the method it uses
+            # for its own uploads); legacy ZipCrypto is broken by design.
+            archive = pyzipper.AESZipFile(
+                zip_file.name, "w", compression=pyzipper.ZIP_DEFLATED, compresslevel=5,
+                encryption=pyzipper.WZ_AES,
+            )
+            archive.setpassword(password.encode("utf-8"))
+        else:
+            # Left unencrypted: the app's online fetch reads it with java.util.zip.
+            archive = zipfile.ZipFile(zip_file.name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5)
+        with archive:
+            archive.write(master_data_file_path, "MasterData.txt")
+
         return zip_file
 
 
@@ -1244,55 +1251,123 @@ def create_phone_extract(user, location_id, with_insuree=False):
     return extract
 
 
-def upload_claim(user, xml):
-    logger.info(f"Uploading claim with user {user.id}")
+def _claim_element(xml):
+    # A claim file's root element is <Claim>; older callers wrap it in another root.
+    root = xml.getroot() if hasattr(xml, "getroot") else xml
+    return root if root.tag == "Claim" else root.find("Claim")
 
+
+def _xml_text(element, tag):
+    value = element.findtext(tag) if element is not None else None
+    return value.strip() if value and value.strip() else None
+
+
+def _xml_date(element, tag):
+    value = _xml_text(element, tag)
+    if not value:
+        return None
+    try:
+        return datetime.datetime.strptime(value, "%d/%m/%Y").date()
+    except ValueError:
+        raise InvalidXMLError(f"Invalid date in {tag}: {value}")
+
+
+def _xml_decimal(element, tag):
+    value = _xml_text(element, tag)
+    try:
+        return decimal.Decimal(value) if value else None
+    except decimal.InvalidOperation:
+        raise InvalidXMLError(f"Invalid number in {tag}: {value}")
+
+
+def _claim_details(claim_element, xml_tag, model, error):
+    details = []
+    container = claim_element.find(f"{xml_tag}s")
+    for element in container.findall(xml_tag) if container is not None else []:
+        code = _xml_text(element, f"{xml_tag}Code")
+        medical = model.objects.filter(code=code, validity_to__isnull=True).first() if code else None
+        if not medical:
+            raise InvalidXMLError(error)
+        details.append({
+            f"{xml_tag.lower()}_id": medical.id,
+            "qty_provided": _xml_decimal(element, f"{xml_tag}Quantity"),
+            "price_asked": _xml_decimal(element, f"{xml_tag}Price"),
+        })
+    return details
+
+
+def upload_claim(user, xml):
+    """
+    Enter the claim of a claim XML file (Tools > Extracts > Upload Claims, mobile claim sync)
+    through claim.services.ClaimCreateService, the path of the GraphQL and FHIR claim creation.
+    Raises InvalidXMLError with the reasons the former uspUpdateClaimFromPhone returned.
+    """
+    from claim.services import ClaimCreateService
+
+    logger.info(f"Uploading claim with user {user.id}")
+    claim_element = _claim_element(xml)
+    details = claim_element.find("Details") if claim_element is not None else None
+    if details is None:
+        raise InvalidXMLError("Missing Claim/Details")
+
+    hf_code = _xml_text(details, "HFCode")
     if settings.ROW_SECURITY:
         logger.info("Check that user can upload claims in claims' health facilities")
-        hf_code = xml.find("Claim").find("Details").find("HFCode").text
         hfs = LocationManager().build_user_location_filter_query(
             user._u, queryset=HealthFacility.filter_queryset().filter(code=hf_code), loc_types=['D'])
         if len(hfs) < 1:
             raise InvalidXMLError(
                 f"User cannot upload claims for health facility {hf_code}"
             )
+    health_facility = HealthFacility.objects.filter(code=hf_code, validity_to__isnull=True).first()
+    if not health_facility:
+        raise InvalidXMLError("Health facility invalid.")
 
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            DECLARE @ret int;
-            EXEC @ret = [dbo].[uspUpdateClaimFromPhone] @XML = %s, @ByPassSubmit = 1;
-            SELECT @ret;
-        """,
-            (ElementTree.tostring(xml),),
-        )
-        # We have to take the second result set. That's the one that contains the results
-        cursor.nextset()
-        cursor.nextset()
-        if cursor.description is None:
-            return
-        res = cursor.fetchone()[0]
+    admin_code = _xml_text(details, "ClaimAdmin")
+    admin = ClaimAdmin.objects.filter(code=admin_code, validity_to__isnull=True).first() if admin_code else None
+    if admin_code and not admin:
+        raise InvalidXMLError("Unknown claim admin code")
 
-        if res == 0:
-            return True
-        elif res == 1:
-            raise InvalidXMLError("Health facility invalid.")
-        elif res == 2:
-            raise InvalidXMLError("Duplicated claim code")
-        elif res == 3:
-            raise InvalidXMLError("Unknown insuree number")
-        elif res == 4:
-            raise InvalidXMLError("Invalid end date")
-        elif res == 5:
-            raise InvalidXMLError("Unknown diagnosis code")
-        elif res == 7:
-            raise InvalidXMLError("Unknown medical item code")
-        elif res == 8:
-            raise InvalidXMLError("Unknown medical service code")
-        elif res == 9:
-            raise InvalidXMLError("Unknown claim admin code")
-        elif res == -1:
-            raise InvalidXMLError("Unknown error occurred")
+    chf_id = _xml_text(details, "CHFID")
+    insuree = Insuree.objects.filter(chf_id=chf_id, validity_to__isnull=True).first() if chf_id else None
+    if not insuree:
+        raise InvalidXMLError("Unknown insuree number")
+
+    date_from = _xml_date(details, "StartDate")
+    date_to = _xml_date(details, "EndDate") or date_from
+    if date_from and date_to < date_from:
+        raise InvalidXMLError("Invalid end date")
+
+    claim = {
+        "code": _xml_text(details, "ClaimCode"),
+        "health_facility_id": health_facility.id,
+        "admin_id": admin.id if admin else None,
+        "insuree_id": insuree.id,
+        "date_claimed": _xml_date(details, "ClaimDate"),
+        "date_from": date_from,
+        "date_to": date_to,
+        "visit_type": _xml_text(details, "VisitType"),
+        "explanation": _xml_text(details, "Comment"),
+        "guarantee_id": _xml_text(details, "GuaranteeNo"),
+    }
+    for tag, field in (("ICDCode", "icd_id"), ("ICDCode1", "icd_1_id"), ("ICDCode2", "icd_2_id"),
+                       ("ICDCode3", "icd_3_id"), ("ICDCode4", "icd_4_id")):
+        icd_code = _xml_text(details, tag)
+        if icd_code:
+            diagnosis = Diagnosis.objects.filter(code=icd_code, validity_to__isnull=True).first()
+            if not diagnosis:
+                raise InvalidXMLError("Unknown diagnosis code")
+            claim[field] = diagnosis.id
+    claim["items"] = _claim_details(claim_element, "Item", Item, "Unknown medical item code")
+    claim["services"] = _claim_details(claim_element, "Service", Service, "Unknown medical service code")
+
+    if Claim.objects.filter(code=claim["code"], validity_to__isnull=True).exists():
+        raise InvalidXMLError("Duplicated claim code")
+    try:
+        ClaimCreateService(user).enter_claim({k: v for k, v in claim.items() if v is not None})
+    except ValidationError as exc:
+        raise InvalidXMLError("; ".join(exc.messages))
+    return True
 
 
 def open_offline_archive(archive: str, password: str = None):
@@ -1620,13 +1695,13 @@ def upload_feedbacks(archive, user):
                 claim=db_claim,
                 validity_to=None,
                 defaults={
-                    care_rendered: care_rendered,
-                    payment_asked: payment_asked,
-                    drug_prescribed: drug_prescribed,
-                    drug_received: drug_received,
-                    assessment: assessment,
-                    # feedback_date: feedback.get("Date"),
-                    # audit_user_id: user.id_for_audit,
+                    "care_rendered": care_rendered,
+                    "payment_asked": payment_asked,
+                    "drug_prescribed": drug_prescribed,
+                    "drug_received": drug_received,
+                    "assessment": assessment,
+                    "feedback_date": feedback.get("Date"),
+                    "audit_user_id": user.id_for_audit,
                 }
             )
             if db_feedback_created:
