@@ -1,7 +1,5 @@
 import logging
 
-from django.utils.translation import gettext as _
-
 from core import PATIENT_CATEGORY_MASK_MALE, PATIENT_CATEGORY_MASK_FEMALE, PATIENT_CATEGORY_MASK_ADULT, \
     PATIENT_CATEGORY_MASK_MINOR
 from import_export import resources, fields

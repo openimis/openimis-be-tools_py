@@ -43,7 +43,6 @@ import tempfile
 import zipfile
 import sqlite3
 import os
-from xml.etree import ElementTree
 
 
 logger = logging.getLogger(__name__)
